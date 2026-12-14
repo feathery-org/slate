@@ -97,7 +97,7 @@ Existing integrations can still send an API key, which is specific to a mode (Li
 `Authorization: Token <API KEY>`
 
 <aside class="notice">
-The examples in this reference send an API key. To use an OAuth app or a personal access token, replace <code>Token &lt;API KEY&gt;</code> with <code>Bearer &lt;TOKEN&gt;</code>. These endpoints only accept an API key: Rotate API Key, <code>GET /api/form/submission/batch/&lt;form_id&gt;/</code> (use <code>GET /api/form/submission/</code>) and <code>/api/form/hidden_field/</code> (use <code>/api/field/hidden/</code>).
+Most examples in this reference send an API key. For endpoints that accept OAuth apps or personal access tokens, replace <code>Token &lt;API KEY&gt;</code> with <code>Bearer &lt;TOKEN&gt;</code>. To <a href="#issue-an-external-review-link">issue</a>, <a href="#revoke-an-external-review-link">revoke</a> or <a href="#list-external-review-links">list</a> external review links, or to <a href="#list-external-review-link-events">read their history</a>, use an organization OAuth app with the <code>review_links:write</code> scope. These endpoints only accept an API key: Rotate API Key, <code>GET /api/form/submission/batch/&lt;form_id&gt;/</code> (use <code>GET /api/form/submission/</code>) and <code>/api/form/hidden_field/</code> (use <code>/api/field/hidden/</code>).
 </aside>
 
 ## Rotate API Key
@@ -3139,6 +3139,284 @@ The revoked link, in the same shape as a listed link. `token` and `url` are not 
 |--------|---------------------------------------------------------------|
 | 404    | No link in your mode (Live/Test) has that ID.                           |
 
+## Issue an External Review Link
+
+`POST https://api.feathery.io/api/form/review-link/`
+
+An external system can give a reviewer access to one existing submission, its uploaded documents, and selected extraction results. The access is read-only unless the link lets the reviewer [correct extraction results](#corrections). Reviewers can return to the link until it expires or an administrator or the issuing app revokes it.
+
+In **Settings → Developer → OAuth apps**, grant your app **External review links** write access in the environment containing the submission. Exchange the app's client ID and secret for an access token using the client credentials flow. Send the token in an `Authorization: Bearer` header. This endpoint requires the organization's OAuth app with the `review_links:write` scope.
+
+```shell
+curl -X POST 'https://api.feathery.io/api/form/review-link/' \
+  -H "Authorization: Bearer ${FEATHERY_ACCESS_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{"form":"Policy intake","user_id":"policy-123","reviewer":"j.smith","expires_in":86400}'
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| form | String | Required. Form name or public form slug. |
+| user_id | String | Required. User ID of the existing submission on this form in the app's environment. |
+| reviewer | String | Required. Email address or username of the reviewer in your system, up to 256 characters. |
+| extraction_run_ids | Array of UUIDs | Optional. Omit to show every extraction run that belongs to this form, as described below. The runs are looked up each time the link is opened, so runs added after issuance appear too. A list limits the link to those runs: up to 100 IDs, each a run of this user that belongs to this form. If the app also has read, run or write access to **Extractions**, the list can name any extraction run of this user in your organization, including runs that belong to another form or to none. A run of another user or another organization is always refused. An empty array shows only the submission and its uploads. |
+| expires_in | Integer | Optional. Positive number of seconds, up to the organization's configured maximum. The initial organization default is 24 hours and the initial maximum is 48 hours. Admins can change both in **Settings → Developer → External review links**, up to 30 days (2,592,000 seconds). |
+| mode | String | Optional. `view`, the default, or `edit`, which also lets the reviewer correct extraction results as described below. Issuing an `edit` link requires the app to also have write access to **Extractions**, and the link accepts corrections only while the app keeps it. |
+
+A successful request returns HTTP 201.
+
+```json
+{
+  "id": "bb525b09-20b9-4aeb-9f1a-c23c66494d90",
+  "url": "https://app.feathery.io/external-review/#<signed-review-token>",
+  "mode": "view",
+  "expires_at": "2027-01-05T18:00:00.482913Z"
+}
+```
+
+`mode` is `view` or `edit`, as requested. `expires_at` is when the link stops working, as an ISO 8601 timestamp in UTC with microseconds.
+
+Give the requesting reviewer the complete `url`, including the fragment after `#`. Keep the link ID for revocation. Feathery returns the URL only once and stores a hash of its secret. If you lose the URL, revoke the link and issue a new one.
+
+**Anyone with the URL can use it until it expires or is revoked.** Feathery records the reviewer supplied by your app without verifying who opens the link. Check each requester's access to the record before issuing a link. If the app needs to save the URL for retrieval after a refresh, store it privately for that requester and record. Keep it out of shared fields, exports and logs. Issue a separate link for each reviewer.
+
+A run belongs to this form when it was started from this form and read only this form's own data. Every file it read must come from this form's file upload fields. Its prompts can include the user's answers: an AI query's questions, each query's criteria and the extraction's context rules. Every answer they name must be to a field placed on this form. A prompt that names a hidden field, server-side ones included, or a field not placed on this form keeps the run off the form. Runs a logic rule chains from one of this form's runs count as started from it.
+
+A run from email intake reads the email and its attachments. It belongs to each form the inbox routed the email to that places every field its prompts name.
+
+The same rules apply to new runs started by a form's server-side logic rules. Older server-side runs that did not record the form remain unassigned. Other runs that do not belong to the form include
+
+- runs started from the dashboard or through [Extract Data from Documents](#extract-data-from-documents)
+- other runs given files by URL or attachment
+- runs reading another form's upload fields or answers
+- runs chained from a run that does not belong to this form
+
+Runs from before external review links were available belong to a form only when all of these hold:
+
+- the run is of an email inbox's extraction, for a user that inbox's email intake created
+- every submission of that user is in the run's organization and was created within five minutes of the user
+- when the upgrade ran, the extraction's saved configuration, including any draft, named no answer in its prompts
+
+Such a run belongs to every form the user has a submission on, even if it was started some other way, such as from the dashboard. A link issued without `extraction_run_ids` never shows runs that do not belong to its form. An app with access to **Extractions** can still name this user's runs in `extraction_run_ids`.
+
+The link shows each run's state: `complete`, `pending` while it is still running or if it never reported a result, or `failed`. It never shows why a run failed. A run's results, extracted images included, are shown only once it is complete. For a run that is not complete, the link shows only its state and the documents it read.
+
+When Feathery can match a value to a location in a shared document, the reviewer can open the corresponding page, spreadsheet cells or text passage next to that value. A value can still appear without a source, for example when its location is missing or ambiguous.
+
+Rerunning an extraction replaces its earlier run. A link issued with `extraction_run_ids` stops showing a replaced run and does not show the new one, so issue a fresh link to share it. A link issued without `extraction_run_ids` shows the new run when it belongs to this form, as described above. A rerun that does not belong to it, such as one started anywhere else, removes the run from the link.
+
+A link stops working when it expires, when it is revoked, when the OAuth app that issued it is deleted, or when the organization's plan no longer includes API access. Deleting an app in **Settings → Developer → OAuth apps** revokes every active link it issued. Rotating or revoking the app's client secret does not affect its links.
+
+### Corrections
+
+On an `edit` link, the reviewer can correct a value of an extraction result when all of these hold:
+
+- The result comes from a completed run the link shows, and the run has finished locating its values in the documents.
+- The result is saved to a field placed on this form. Results saved to hidden fields, to another form's fields or to file upload fields, and images, can't be corrected.
+- Each of its values is text, a number up to 9,007,199,254,740,991 in magnitude, or true/false. Lists, objects, and text that parses as a JSON object or array can't be corrected.
+- It has a single value, unless its field is repeated. When a team member applies the run's results with **Save** in Feathery, a field that isn't repeated gets only the first value.
+- The app that issued the link still has write access to **Extractions**.
+
+A correction must keep the value's type and must be a value the field accepts. Password, PIN and payment fields, and results saved to them, are never shown. A `view` link shows the same results without the option to correct them.
+
+The app's write access to **Extractions** is checked on every correction. Once it is removed in **Settings → Developer → OAuth apps**, the link offers no corrections and refuses them, but still opens. What the app may show is checked only when the link is issued. For example, removing the app's access to **Extractions** does not take away runs of other forms it named in `extraction_run_ids`.
+
+A correction changes only the extraction result. It does not change the submission's data, run integrations, webhooks or logic rules, change the submission's completion, or count as feedback on confidence scores. It waits on the run as an edit that has not been applied, and a team member applies it to the submission with **Save** when reviewing the run in Feathery, as for an edit made there.
+
+Correcting a free-form answer clears its confidence score. Other values keep their confidence score. If the run has an overall confidence score, it is recalculated.
+
+Each correction that changes a value is recorded in the link's [history](#link-history), not in the audit log. Saving the value a result already has changes and records nothing, so saving it again is harmless. If the result changed after the reviewer loaded it, the correction is refused and the reviewer sees the current value.
+
+### Link History
+
+Each link keeps a history that an administrator can see in **Results** and the issuing app can read with [List External Review Link Events](#list-external-review-link-events). It records when the link was issued, opened, expired or revoked, each document the reviewer opened, with its file name, and each correction the reviewer saved, with the result it corrected. Opens and corrections record the reviewer's IP address and user agent. Every correction that changes a value is recorded, without the old or new value. Repeated opens of the link, or of the same document, from the same IP address within 5 minutes are recorded once. IPv6 addresses in the same /64 network count as the same address. Entries made by the issuing app keep the app's name from that time, even after the app is deleted. Issuing and revoking links, and an app listing its links or reading their history, are also recorded in the [audit log](#list-audit-log-events).
+
+### Errors
+
+| Status | Meaning |
+|--------|---------|
+| 400    | Invalid `expires_in`, `mode` or `extraction_run_ids`, for example a lifetime above the organization maximum, a run of another user, or a run that does not belong to this form when the app has no access to **Extractions**. |
+| 401    | The access token is missing, invalid or expired. |
+| 403    | The token is not from an organization OAuth app with the `review_links:write` scope, the organization's plan does not include API access, or `mode` is `edit` and the app has no write access to **Extractions** (`extractions:write`). |
+| 404    | No such form, or no submission from that user on it in the app's mode (Live/Test). |
+| 415    | The request body is not JSON. Send `Content-Type: application/json`. |
+
+## Revoke an External Review Link
+
+`DELETE https://api.feathery.io/api/form/review-link/<LINK ID>/`
+
+Use the issuing app's access token with the `review_links:write` scope. Revocation stops subsequent reads of the submission and documents. Success, including revoking a link that already expired or was revoked, returns HTTP 204 with an empty body.
+
+```shell
+curl -X DELETE 'https://api.feathery.io/api/form/review-link/<LINK ID>/' \
+  -H "Authorization: Bearer ${FEATHERY_ACCESS_TOKEN}"
+```
+
+An administrator can also open the form's submission in **Results** and use **External review links** to see link activity and revoke an individual link.
+
+### Errors
+
+| Status | Meaning |
+|--------|---------|
+| 401    | The access token is missing, invalid or expired. |
+| 403    | The token is not from an organization OAuth app with the `review_links:write` scope, or the organization's plan does not include API access. |
+| 404    | This app did not issue a link with that ID in its mode (Live/Test). |
+
+## List External Review Links
+
+`GET https://api.feathery.io/api/form/review-link/`
+
+Use the issuing app's access token with the `review_links:write` scope. The response lists the links this app issued in its mode (Live/Test), newest first, optionally filtered to one form or one submission. Links issued by other apps are not included.
+
+```shell
+curl 'https://api.feathery.io/api/form/review-link/?form=Policy%20intake&user_id=policy-123' \
+  -H "Authorization: Bearer ${FEATHERY_ACCESS_TOKEN}"
+```
+
+> The above command outputs JSON structured like this:
+
+```json
+{
+  "count": 1,
+  "next": null,
+  "previous": null,
+  "total_pages": 1,
+  "current_page": 1,
+  "results": [
+    {
+      "id": "bb525b09-20b9-4aeb-9f1a-c23c66494d90",
+      "form_id": "kq8V3s",
+      "user_id": "policy-123",
+      "reviewer": "j.smith",
+      "mode": "view",
+      "status": "active",
+      "created_at": "2027-01-04T18:00:00.482913Z",
+      "expires_at": "2027-01-05T18:00:00.482913Z",
+      "revoked_at": null
+    }
+  ]
+}
+```
+
+<aside class="notice">
+Listed links never include <code>url</code>. Only the response that issues a link hands it out.
+</aside>
+
+### Query Parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| form | String (Optional) | Only return links for this form, specified by name or public form slug. |
+| user_id | String (Optional) | Only return links for this user's submissions. |
+| page | Integer (Optional) | Page number. Defaults to 1. |
+| page_size | Integer (Optional) | Results per page. Defaults to 50, max 100. |
+
+### Response Body
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| count | Integer | The total number of links matching the filters. |
+| next | URL | The URL of the next page of results, or `null`. |
+| previous | URL | The URL of the previous page of results, or `null`. |
+| total_pages | Integer | The total number of pages of results. |
+| current_page | Integer | The page these results come from. |
+| results | Object[] | The links, each with the parameters below. |
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| id | UUID | The link ID returned when the link was issued. |
+| form_id | String | The form's live public slug, as used in its live URL, or `null` if the form has none. |
+| user_id | String | User ID of the submission the link opens. |
+| reviewer | String | The reviewer given when the link was issued. |
+| mode | String | `view` or `edit`. |
+| status | String | `active`, `expired` or `revoked`. A revoked link stays `revoked` after its expiry time. |
+| created_at | Datetime | When the link was issued. |
+| expires_at | Datetime | When the link stops working, or stopped. |
+| revoked_at | Datetime | When the link was revoked, or `null`. |
+
+### Errors
+
+| Status | Meaning |
+|--------|---------|
+| 401    | The access token is missing, invalid or expired. |
+| 403    | The token is not from an organization OAuth app with the `review_links:write` scope, or the organization's plan does not include API access. |
+| 404    | No form matched the `form` filter. |
+
+## List External Review Link Events
+
+`GET https://api.feathery.io/api/form/review-link/<LINK ID>/events/`
+
+Use the issuing app's access token with the `review_links:write` scope. The response is the link's [history](#link-history), newest first. It includes the IP address and user agent of each recorded open and correction.
+
+```shell
+curl 'https://api.feathery.io/api/form/review-link/<LINK ID>/events/' \
+  -H "Authorization: Bearer ${FEATHERY_ACCESS_TOKEN}"
+```
+
+> The above command outputs JSON structured like this:
+
+```json
+{
+  "count": 2,
+  "next": null,
+  "previous": null,
+  "total_pages": 1,
+  "current_page": 1,
+  "results": [
+    {
+      "action": "document_opened",
+      "occurred_at": "2027-01-04T18:12:31.104772Z",
+      "reviewer": "j.smith",
+      "actor": "j.smith",
+      "actor_name": null,
+      "detail": "policy.pdf",
+      "ip": "203.0.113.7",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    },
+    {
+      "action": "issued",
+      "occurred_at": "2027-01-04T18:00:00.482913Z",
+      "reviewer": "j.smith",
+      "actor": "<CLIENT ID>",
+      "actor_name": "Claims portal",
+      "detail": "",
+      "ip": "",
+      "user_agent": ""
+    }
+  ]
+}
+```
+
+### Query Parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| page | Integer (Optional) | Page number. Defaults to 1. |
+| page_size | Integer (Optional) | Results per page. Defaults to 50, max 100. |
+
+### Response Body
+
+A paginated object like the one from [List External Review Links](#list-external-review-links), whose `results` are events with these parameters.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| action | String | `issued`, `opened`, `document_opened`, `edited`, `expired` or `revoked`. |
+| occurred_at | Datetime | When it happened. |
+| reviewer | String | The reviewer given when the link was issued. |
+| actor | String | The app's client ID when an app issued or revoked the link, the administrator's email when an administrator revoked it or deleted the app, or `system` for `expired`. For `opened`, `document_opened` and `edited`, this repeats the app-supplied `reviewer`. It does not verify who used the URL. |
+| actor_name | String | The app's name at the time, for events the app wrote, otherwise `null`. |
+| detail | String | The file name for `document_opened`. For `edited`, the extraction's name and the result's label, as `W-2: Employer`, followed by ` (value 2)` with the value's position when the result has several values. Otherwise empty. |
+| ip | String | The requester's IP address for `opened`, `document_opened` and `edited`, otherwise empty. |
+| user_agent | String | The requester's user agent for `opened`, `document_opened` and `edited`, otherwise empty. |
+
+### Errors
+
+| Status | Meaning |
+|--------|---------|
+| 401    | The access token is missing, invalid or expired. |
+| 403    | The token is not from an organization OAuth app with the `review_links:write` scope, or the organization's plan does not include API access. |
+| 404    | This app did not issue a link with that ID in its mode (Live/Test). |
+
 ## Retrieve Form Defaults
 
 ```python
@@ -4169,9 +4447,9 @@ Each event has the following parameters. Fields that don't apply to an event are
 | timestamp      | Datetime | When the event occurred, in UTC with millisecond precision.                                                            |
 | category       | String   | One of `login`, `data`, `bulk_export`, `config_change` or `permission_denied`.                                         |
 | action         | String   | What was done, e.g. `view`, `create`, `update`, `delete`, `publish` or `export`.                                       |
-| actor_type     | String   | `account` for a dashboard user, or `api_key` for a request made with an API key.                                       |
-| actor_id       | String   | The dashboard user's ID, or the ID of the mode (Live/Test) whose API key was used.                                                 |
-| actor_label    | String   | The dashboard user's email, or the mode's internal name (`Production` for Live mode, `Development` for Test mode).                                                                     |
+| actor_type     | String   | `account` for a dashboard user, `api_key` for a request made with an API key, or `api_client` for an OAuth app acting on its own, such as one issuing an external review link. |
+| actor_id       | String   | The dashboard user's ID, the ID of the mode (Live/Test) whose API key was used, or the OAuth app's client ID.                                                 |
+| actor_label    | String   | The dashboard user's email, the mode's internal name (`Production` for Live mode, `Development` for Test mode), or the OAuth app's name.                                                                     |
 | resource_type  | String   | The kind of resource acted on, e.g. `form`, `submission`, `account` or `organization`.                                 |
 | resource_id    | String   | The ID of the resource acted on.                                                                                       |
 | resource_label | String   | A human-readable name for the resource, such as a form name or email.                                                  |
@@ -4200,10 +4478,10 @@ The tables below list every `action` recorded in each category and the `resource
 
 | Action     | Resource types                                                        | Recorded when                                                                                                                            |
 |------------|-----------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| view       | submission, form, task, envelope, extraction, extraction_run          | Submission data is viewed, searched or listed, a document is generated through the API, or a form's integration logs, tasks, envelopes, extractions or extraction results are read. |
-| create     | submission                                                            | A submission is created through the API.                                                                                                 |
+| view       | submission, form, task, envelope, extraction, extraction_run, review_link | Submission data is viewed, searched or listed, a document is generated through the API, a form's integration logs, tasks, envelopes, extractions or extraction results are read, or an OAuth app lists its external review links or reads a link's history. |
+| create     | submission, review_link                                               | A submission is created through the API, or an OAuth app issues an external review link.                                                 |
 | update     | submission, extraction_run                                            | Submission values or status are edited, an API submission updates an existing user, or extraction results are edited.                   |
-| delete     | submission, envelope, extraction_run                                  | A submission, document envelope or extraction run is deleted, individually or in bulk.                                                  |
+| delete     | submission, envelope, extraction_run, review_link                     | A submission, document envelope or extraction run is deleted, individually or in bulk, or an external review link is revoked by its app or an administrator. Links revoked because their OAuth app was deleted appear in each link's history, not as separate events here. |
 | import     | submission                                                            | Submissions are bulk uploaded.                                                                                                           |
 | claim      | submission                                                            | A user claims a submission's task.                                                                                                       |
 | reassign   | task                                                                  | Tasks are reassigned in bulk.                                                                                                            |
@@ -4234,6 +4512,8 @@ The tables below list every `action` recorded in each category and the `resource
 | promote  | form                                                                                                                                   | A form's staging copy is promoted to live.                                                                            |
 | import   | form                                                                                                                                   | Feathery staff import a form migration package into your account.                                                |
 | export   | form                                                                                                                                   | Feathery staff package your forms for migration.                                                                  |
+
+Changing the organization's external review link lifetimes is recorded as an `update` on `organization`.
 
 `config_change` `update` events name the fields that changed in `metadata.changes`, except on `integration`, whose updates don't list fields. Values are recorded only for roles, permissions and group access, as described in [Event Metadata](#event-metadata).
 
