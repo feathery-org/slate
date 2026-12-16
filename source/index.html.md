@@ -3180,7 +3180,7 @@ Give the requesting reviewer the complete `url`, including the fragment after `#
 
 **Anyone with the URL can use it until it expires or is revoked.** Feathery records the reviewer supplied by your app without verifying who opens the link. Check each requester's access to the record before issuing a link. If the app needs to save the URL for retrieval after a refresh, store it privately for that requester and record. Keep it out of shared fields, exports and logs. Issue a separate link for each reviewer.
 
-A run belongs to this form when it was started from this form and read only this form's own data. Every file it read must come from this form's file upload fields. Its prompts can include the user's answers: an AI query's questions, each query's criteria and the extraction's context rules. Every answer they name must be to a field placed on this form. A prompt that names a hidden field, server-side ones included, or a field not placed on this form keeps the run off the form. Runs a logic rule chains from one of this form's runs count as started from it.
+A run belongs to this form when it was started from this form and read only this form's own data. Every file it read must come from this form's file upload fields. Every answer named in an AI query's questions or criteria or in the extraction's context rules must come from a field placed on this form. A prompt that names a password, PIN, payment or hidden field keeps the run off the form, even if the field appears on it. Runs a logic rule chains from one of this form's runs count as started from it.
 
 A run from email intake reads the email and its attachments. It belongs to each form the inbox routed the email to that places every field its prompts name.
 
@@ -3194,18 +3194,23 @@ The same rules apply to new runs started by a form's server-side logic rules. Ol
 Runs from before external review links were available belong to a form only when all of these hold:
 
 - the run is of an email inbox's extraction, for a user that inbox's email intake created
+- the run itself recorded when the inbox received the email
 - every submission of that user is in the run's organization and was created within five minutes of the user
 - when the upgrade ran, the extraction's saved configuration, including any draft, named no answer in its prompts
 
-Such a run belongs to every form the user has a submission on, even if it was started some other way, such as from the dashboard. A link issued without `extraction_run_ids` never shows runs that do not belong to its form. An app with access to **Extractions** can still name this user's runs in `extraction_run_ids`.
+Such a run belongs to every form the user has a submission on. A dashboard or API rerun does not inherit the inbox's forms. An app with access to **Extractions** can still name this user's runs in `extraction_run_ids` when their origin is unknown.
 
 The link shows each run's state: `complete`, `pending` while it is still running or if it never reported a result, or `failed`. It never shows why a run failed. A run's results, extracted images included, are shown only once it is complete. For a run that is not complete, the link shows only its state and the documents it read.
+
+**Hide from Review** hides a question's extracted values and images from the reviewer. It does not redact the source documents or the submission's own answers.
 
 When Feathery can match a value to a location in a shared document, the reviewer can open the corresponding page, spreadsheet cells or text passage next to that value. A value can still appear without a source, for example when its location is missing or ambiguous.
 
 Rerunning an extraction replaces its earlier run. A link issued with `extraction_run_ids` stops showing a replaced run and does not show the new one, so issue a fresh link to share it. A link issued without `extraction_run_ids` shows the new run when it belongs to this form, as described above. A rerun that does not belong to it, such as one started anywhere else, removes the run from the link.
 
-A link stops working when it expires, when it is revoked, when the OAuth app that issued it is deleted, or when the organization's plan no longer includes API access. Deleting an app in **Settings → Developer → OAuth apps** revokes every active link it issued. Rotating or revoking the app's client secret does not affect its links.
+A link stops working when it expires or is revoked. Deleting an app in **Settings → Developer → OAuth apps** revokes every active link it issued. Rotating or revoking the app's client secret does not affect its links.
+
+Feathery checks the issuing app's current permissions on every request. A link is unavailable while the organization lacks API access or the app lacks `review_links:write`. If the app loses all **Extractions** access, a link with `extraction_run_ids` can show only the selected runs that belong to this form. Restoring permissions can restore access until the link expires. Revoke the link to end access permanently.
 
 ### Corrections
 
@@ -3213,15 +3218,18 @@ On an `edit` link, the reviewer can correct a value of an extraction result when
 
 - The result comes from a completed run the link shows, and the run has finished locating its values in the documents.
 - The result is saved to a field placed on this form. Results saved to hidden fields, to another form's fields or to file upload fields, and images, can't be corrected.
+- The team's review page can apply the result through a current document extraction question. Removed questions, standalone AI queries and results displayed as comparison snapshots are read-only.
 - Each of its values is text, a number up to 9,007,199,254,740,991 in magnitude, or true/false. Lists, objects, and text that parses as a JSON object or array can't be corrected.
 - It has a single value, unless its field is repeated. When a team member applies the run's results with **Save** in Feathery, a field that isn't repeated gets only the first value.
 - The app that issued the link still has write access to **Extractions**.
 
 A correction must keep the value's type and must be a value the field accepts. Password, PIN and payment fields, and results saved to them, are never shown. A `view` link shows the same results without the option to correct them.
 
-The app's write access to **Extractions** is checked on every correction. Once it is removed in **Settings → Developer → OAuth apps**, the link offers no corrections and refuses them, but still opens. What the app may show is checked only when the link is issued. For example, removing the app's access to **Extractions** does not take away runs of other forms it named in `extraction_run_ids`.
+An `edit` link becomes view-only while the app lacks write access to **Extractions**. The reviewer page checks access once a minute while visible. If permissions change what a link can show or edit, the page clears the review and asks the reviewer to reload. Revocation cannot remove copies a reviewer has already downloaded.
 
 A correction changes only the extraction result. It does not change the submission's data, run integrations, webhooks or logic rules, change the submission's completion, or count as feedback on confidence scores. It waits on the run as an edit that has not been applied, and a team member applies it to the submission with **Save** when reviewing the run in Feathery, as for an edit made there.
+
+If a result changes while a team member is reviewing it, Feathery asks them to reload and check the latest value before saving the run.
 
 Correcting a free-form answer clears its confidence score. Other values keep their confidence score. If the run has an overall confidence score, it is recalculated.
 
@@ -3268,6 +3276,8 @@ An administrator can also open the form's submission in **Results** and use **Ex
 
 Use the issuing app's access token with the `review_links:write` scope. The response lists the links this app issued in its mode (Live/Test), newest first, optionally filtered to one form or one submission. Links issued by other apps are not included.
 
+For more than 10,000 matches, `count` and `total_pages` reflect the first 10,000. Follow `next` until it is `null` to read the entire list.
+
 ```shell
 curl 'https://api.feathery.io/api/form/review-link/?form=Policy%20intake&user_id=policy-123' \
   -H "Authorization: Bearer ${FEATHERY_ACCESS_TOKEN}"
@@ -3278,6 +3288,7 @@ curl 'https://api.feathery.io/api/form/review-link/?form=Policy%20intake&user_id
 ```json
 {
   "count": 1,
+  "has_more": false,
   "next": null,
   "previous": null,
   "total_pages": 1,
@@ -3315,10 +3326,11 @@ Listed links never include <code>url</code>. Only the response that issues a lin
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| count | Integer | The total number of links matching the filters. |
+| count | Integer | The number of links matching the filters, capped at 10,000. |
+| has_more | Boolean | `true` when more than 10,000 links match. Use `next` to tell whether another page follows this one. |
 | next | URL | The URL of the next page of results, or `null`. |
 | previous | URL | The URL of the previous page of results, or `null`. |
-| total_pages | Integer | The total number of pages of results. |
+| total_pages | Integer | Pages covered by `count`. Additional pages are available when `has_more` is `true`. |
 | current_page | Integer | The page these results come from. |
 | results | Object[] | The links, each with the parameters below. |
 
@@ -3328,8 +3340,8 @@ Listed links never include <code>url</code>. Only the response that issues a lin
 | form_id | String | The form's live public slug, as used in its live URL, or `null` if the form has none. |
 | user_id | String | User ID of the submission the link opens. |
 | reviewer | String | The reviewer given when the link was issued. |
-| mode | String | `view` or `edit`. |
-| status | String | `active`, `expired` or `revoked`. A revoked link stays `revoked` after its expiry time. |
+| mode | String | `view` or `edit` at issuance. The app's current permissions can limit corrections. |
+| status | String | `active`, `expired` or `revoked`. An active link still requires the app's current permissions. A revoked link stays `revoked` after its expiry time. |
 | created_at | Datetime | When the link was issued. |
 | expires_at | Datetime | When the link stops working, or stopped. |
 | revoked_at | Datetime | When the link was revoked, or `null`. |
